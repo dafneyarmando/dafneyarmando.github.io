@@ -155,7 +155,7 @@ const countdownMinutes = document.getElementById('countdownMinutes');
 const countdownSeconds = document.getElementById('countdownSeconds');
 
 // Fecha del evento
-const weddingDate = new Date('2027-03-20T19:00:00');
+const weddingDate = new Date('2027-03-20T16:00:00-06:00');
 
 function formatCountdownValue(value) {
   return String(value).padStart(2, '0');
