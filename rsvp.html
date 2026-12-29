@@ -507,6 +507,7 @@
     let searchTimer;
     let searchVersion = 0;
     let invitationData = null;
+    let initialResponses = new Map();
 
     const searchInput = document.getElementById('searchInput');
     const results = document.getElementById('results');
@@ -526,6 +527,7 @@
       statusMessage.innerHTML = '';
       saveButton.classList.add('is-hidden');
       invitationData = null;
+      initialResponses.clear();
 
       if (query.length < 3) return;
 
@@ -570,6 +572,10 @@
     }
 
     async function loadInvitation(person) {
+      clearTimeout(searchTimer);
+      const thisInvitation = ++searchVersion;
+      invitationData = null;
+      initialResponses.clear();
       searchInput.value = person.nombre;
       results.innerHTML = '';
       invitationArea.innerHTML =
@@ -583,9 +589,11 @@
           id: person.id
         });
 
+        if (thisInvitation !== searchVersion) return;
         invitationData = response.invitacion;
         renderInvitation(invitationData);
       } catch (error) {
+        if (thisInvitation !== searchVersion) return;
         invitationArea.innerHTML =
           '<div class="rsvp-error">' + escapeHtml(error.message) + '</div>';
       }
@@ -593,6 +601,7 @@
 
     function renderInvitation(data) {
       invitationArea.innerHTML = '';
+      initialResponses.clear();
 
       const heading = document.createElement('div');
       heading.className = 'rsvp-form-heading';
@@ -612,6 +621,7 @@
         // Así document.getElementById / querySelector sí pueden
         // encontrar los campos de acompañante y niños.
         loadExistingConfirmation(card, person);
+        initialResponses.set(person.id, JSON.stringify(readGuestResponse(person, card)));
       });
 
       saveButton.classList.remove('is-hidden');
@@ -716,12 +726,15 @@
         details.id = 'childrenDetails_' + person.id;
         childrenBlock.appendChild(details);
 
+        // Conserva los datos escritos aunque se reduzca y vuelva a aumentar la cantidad.
+        const borrador = [];
         select.addEventListener('change', () => {
-          renderChildren(
-            person.id,
-            Number(select.value),
-            []
-          );
+          const nombres = details.querySelectorAll('[data-child-name]');
+          const edades = details.querySelectorAll('[data-child-age]');
+          nombres.forEach((input, i) => {
+            borrador[i] = { nombre: input.value, edad: edades[i] ? edades[i].value : '' };
+          });
+          renderChildren(person.id, Number(select.value), borrador);
         });
 
         extras.appendChild(childrenBlock);
@@ -848,6 +861,7 @@
             class="rsvp-input"
             type="text"
             placeholder="Nombre"
+            required
             data-child-name="${escapeAttr(id)}"
             value="${escapeAttr(values.nombre || '')}"
           >
@@ -858,8 +872,10 @@
             max="11"
             inputmode="numeric"
             placeholder="Edad"
+            step="1"
+            required
             data-child-age="${escapeAttr(id)}"
-            value="${escapeAttr(values.edad || '')}"
+            value="${escapeAttr(values.edad ?? '')}"
           >
         `;
 
@@ -869,104 +885,129 @@
 
     saveButton.addEventListener('click', saveConfirmations);
 
-    async function saveConfirmations() {
-      if (!invitationData) return;
+    // Lee el estado sin validarlo, para distinguir modificaciones reales
+    // de respuestas anteriores que se restauraron automáticamente.
+    function readGuestResponse(person, card) {
+      const attendance = card.querySelector(
+        'input[name="asiste_' + CSS.escape(person.id) + '"]:checked'
+      );
+      if (!attendance) return null;
 
+      const attends = attendance.value === '1';
+      const response = {
+        id: person.id,
+        asiste: attends,
+        llevaAcompanante: false,
+        nombreAcompanante: '',
+        numeroNinos: 0,
+        ninosDetalle: []
+      };
+
+      if (attends && person.acompanante) {
+        const companion = card.querySelector(
+          'input[name="acompanante_' + CSS.escape(person.id) + '"]:checked'
+        );
+        response.llevaAcompanante = companion ? companion.value === '1' : null;
+        if (response.llevaAcompanante) {
+          response.nombreAcompanante = document.getElementById(
+            'companionInput_' + person.id
+          ).value.trim();
+        }
+      }
+
+      if (attends && person.ninos) {
+        const select = document.getElementById('children_' + person.id);
+        if (select) {
+          response.numeroNinos = Number(select.value) || 0;
+          const names = card.querySelectorAll('[data-child-name]');
+          const ages = card.querySelectorAll('[data-child-age]');
+          for (let i = 0; i < response.numeroNinos; i++) {
+            response.ninosDetalle.push({
+              nombre: names[i] ? names[i].value.trim() : '',
+              edad: ages[i] ? ages[i].value : ''
+            });
+          }
+        }
+      }
+      return response;
+    }
+
+    function validateGuestResponse(person, response, card) {
+      if (!response.asiste) return true;
+      if (person.acompanante && response.llevaAcompanante === null) {
+        alert('Indica si ' + person.nombre + ' llevará acompañante.');
+        return false;
+      }
+      if (response.llevaAcompanante && !response.nombreAcompanante) {
+        alert('Escribe el nombre del acompañante de ' + person.nombre + '.');
+        document.getElementById('companionInput_' + person.id).focus();
+        return false;
+      }
+
+      const names = card.querySelectorAll('[data-child-name]');
+      const ages = card.querySelectorAll('[data-child-age]');
+      for (let i = 0; i < response.ninosDetalle.length; i++) {
+        const child = response.ninosDetalle[i];
+        if (!child.nombre) {
+          alert('Escribe el nombre del menor ' + (i + 1) + ' de ' + person.nombre + '.');
+          if (names[i]) names[i].focus();
+          return false;
+        }
+        const age = Number(child.edad);
+        if (!child.edad.trim() || !/^\d+$/.test(child.edad) ||
+            !Number.isInteger(age) || age < 0 || age > 11) {
+          alert('Indica la edad del menor ' + (i + 1) + ' de ' + person.nombre + ' (0 a 11 años).');
+          if (ages[i]) ages[i].focus();
+          return false;
+        }
+        child.edad = String(age);
+      }
+      return true;
+    }
+
+    async function saveConfirmations() {
+      if (!invitationData || saveButton.disabled) return;
       statusMessage.innerHTML = '';
 
       const respuestas = [];
-
+      let algunaSeleccionada = false;
       for (const person of invitationData.integrantes) {
         const card = document.querySelector(
           '.guest-card[data-id="' + CSS.escape(person.id) + '"]'
         );
+        const response = readGuestResponse(person, card);
+        if (!response) continue;
+        algunaSeleccionada = true;
 
-        const attendance = card.querySelector(
-          'input[name="asiste_' + CSS.escape(person.id) + '"]:checked'
-        );
+        // No reenvía respuestas restauradas que no se editaron.
+        // Así conserva su fecha y la persona que respondió originalmente.
+        if (initialResponses.get(person.id) === JSON.stringify(response)) continue;
+        if (!validateGuestResponse(person, response, card)) return;
 
-        // Si no responde por esta persona, no se modifica.
-        if (!attendance) continue;
-
-        const attends = attendance.value === '1';
-
-        const response = {
-          id: person.id,
-          asiste: attends,
-          llevaAcompanante: false,
-          nombreAcompanante: '',
-          numeroNinos: 0,
-          ninosDetalle: []
-        };
-
-        if (attends && person.acompanante) {
-          const companion = card.querySelector(
-            'input[name="acompanante_' + CSS.escape(person.id) + '"]:checked'
-          );
-
-          if (!companion) {
-            alert('Indica si ' + person.nombre + ' llevará acompañante.');
-            return;
-          }
-
-          response.llevaAcompanante = companion.value === '1';
-
-          if (response.llevaAcompanante) {
-            const input = document.getElementById(
-              'companionInput_' + person.id
-            );
-
-            response.nombreAcompanante = input.value.trim();
-
-            if (!response.nombreAcompanante) {
-              alert(
-                'Escribe el nombre del acompañante de ' +
-                person.nombre +
-                '.'
-              );
-              input.focus();
-              return;
-            }
-          }
-        }
-
-        if (attends && person.ninos) {
-          const select = document.getElementById('children_' + person.id);
-
-          if (select) {
-            response.numeroNinos = Number(select.value) || 0;
-
-            const names = card.querySelectorAll(
-              '[data-child-name="' + CSS.escape(person.id) + '"]'
-            );
-            const ages = card.querySelectorAll(
-              '[data-child-age="' + CSS.escape(person.id) + '"]'
-            );
-
-            for (let i = 0; i < response.numeroNinos; i++) {
-              response.ninosDetalle.push({
-                nombre: names[i] ? names[i].value.trim() : '',
-                edad: ages[i] ? ages[i].value : ''
-              });
-            }
-          }
-        }
-
+        // Estado que vio al abrir el formulario; permite detectar cambios simultáneos.
+        response.base = person.confirmacion || null;
         respuestas.push(response);
       }
 
-      if (!respuestas.length) {
+      if (!algunaSeleccionada) {
         alert('Selecciona Sí o No para al menos una persona.');
+        return;
+      }
+      if (!respuestas.length) {
+        statusMessage.innerHTML =
+          '<div class="rsvp-message">Tus respuestas ya están guardadas. No has realizado cambios.</div>';
         return;
       }
 
       saveButton.disabled = true;
       saveButton.textContent = 'Guardando…';
+      searchInput.disabled = true;
+      const controls = Array.from(invitationArea.querySelectorAll('input, select'));
+      controls.forEach(control => { control.disabled = true; });
       statusMessage.innerHTML =
         '<div class="rsvp-message">Registrando tu confirmación…</div>';
 
       const requestId = makeRequestId();
-
       const payload = {
         requestId,
         token: invitationData.token,
@@ -977,10 +1018,12 @@
       try {
         submitPost(requestId, payload);
         await waitForReceipt(requestId);
-        showThankYou();
+        showThankYou(respuestas);
       } catch (error) {
         saveButton.disabled = false;
         saveButton.textContent = 'Guardar confirmación';
+        searchInput.disabled = false;
+        controls.forEach(control => { control.disabled = false; });
         statusMessage.innerHTML =
           '<div class="rsvp-error">' + escapeHtml(error.message) + '</div>';
       }
@@ -1043,7 +1086,15 @@
       );
     }
 
-    function showThankYou() {
+    function showThankYou(respuestas) {
+      const todasAsisten = respuestas.every(r => r.asiste);
+      const ningunaAsiste = respuestas.every(r => !r.asiste);
+      const singular = respuestas.length === 1;
+      const mensaje = todasAsisten
+        ? (singular ? 'Nos dará mucho gusto compartir este día contigo.' : 'Nos dará mucho gusto compartir este día con ustedes.')
+        : ningunaAsiste
+          ? (singular ? 'Lamentamos que no puedas acompañarnos. Muchas gracias por hacérnoslo saber.' : 'Lamentamos que no puedan acompañarnos. Muchas gracias por hacérnoslo saber.')
+          : 'Muchas gracias por tomarse el tiempo de responder. Hemos registrado las respuestas de asistencia y de no asistencia.';
       app.innerHTML = `
         <section class="thank-you">
           <div class="thank-you__card">
@@ -1057,7 +1108,7 @@
 
             <p class="thank-you__copy">
               Hemos registrado correctamente tu respuesta.
-              Gracias por acompañarnos en este momento tan importante.
+              ${escapeHtml(mensaje)}
             </p>
 
             <a class="button button--primary" href="${HOME_URL}">
@@ -1179,7 +1230,7 @@
     }
 
     function escapeAttr(value) {
-      return String(value || '')
+      return String(value ?? '')
         .replace(/&/g, '&amp;')
         .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
